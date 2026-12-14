@@ -2590,6 +2590,11 @@ pub struct TableEditState {
     pub pending_focus: Option<(usize, usize)>,
     /// Caret index in raw cell text when entering edit mode from a display click.
     pub pending_cursor_char: Option<usize>,
+    /// `(row, col, anchor char)` while a press that started on a display-mode cell
+    /// is still held: the cell's TextEdit did not receive that press, so egui
+    /// will not drag-select in it. The edit branch extends the selection from
+    /// the anchor to the pointer itself until the button is released.
+    pub drag_select_anchor: Option<(usize, usize, usize)>,
     /// Whether any cell had focus in the previous frame.
     /// Used to detect when focus leaves the table entirely.
     pub had_focus_last_frame: bool,
@@ -2623,6 +2628,7 @@ impl TableEditState {
         self.focused_cell = None;
         self.pending_focus = None;
         self.pending_cursor_char = None;
+        self.drag_select_anchor = None;
     }
 
     /// Move to the next cell (right, then down to next row).
@@ -3481,6 +3487,47 @@ impl<'a> EditableTable<'a> {
                                                         edit_state.content_modified = true;
                                                     }
 
+                                                    // Drag-select for a press that began while this
+                                                    // cell was still in display mode (see
+                                                    // `TableEditState::drag_select_anchor`).
+                                                    if let Some((ar, ac, anchor)) =
+                                                        edit_state.drag_select_anchor
+                                                    {
+                                                        if (ar, ac) == (row_idx, col_idx) {
+                                                            let (down, pos) = ui.input(|i| {
+                                                                (
+                                                                    i.pointer.primary_down(),
+                                                                    i.pointer.interact_pos(),
+                                                                )
+                                                            });
+                                                            if !down {
+                                                                edit_state.drag_select_anchor = None;
+                                                            } else if let Some(pos) = pos {
+                                                                let len = cell.text.chars().count();
+                                                                let current = output
+                                                                    .galley
+                                                                    .cursor_from_pos(
+                                                                        pos - output.galley_pos,
+                                                                    )
+                                                                    .index
+                                                                    .min(len);
+                                                                let mut state = output.state.clone();
+                                                                state.cursor.set_char_range(Some(
+                                                                    egui::text::CCursorRange::two(
+                                                                        egui::text::CCursor::new(
+                                                                            anchor.min(len),
+                                                                        ),
+                                                                        egui::text::CCursor::new(
+                                                                            current,
+                                                                        ),
+                                                                    ),
+                                                                ));
+                                                                state.store(ui.ctx(), cell_id);
+                                                                ui.ctx().request_repaint();
+                                                            }
+                                                        }
+                                                    }
+
                                                     let response = output.response;
                                                     if response.has_focus() {
                                                         edit_state.focused_cell =
@@ -3524,6 +3571,15 @@ impl<'a> EditableTable<'a> {
                                                     );
                                                     cell_click_targets
                                                         .push(((row_idx, col_idx), response.rect));
+                                                    #[cfg(test)]
+                                                    ui.memory_mut(|mem| {
+                                                        mem.data.insert_temp(
+                                                            table_id
+                                                                .with("display_cell_rect")
+                                                                .with((row_idx, col_idx)),
+                                                            response.rect,
+                                                        );
+                                                    });
                                                     let math_on = ui.ctx().data(|data| {
                                                         data.get_temp::<bool>(
                                                             crate::markdown::math::render_math_temp_id(),
@@ -3592,14 +3648,18 @@ impl<'a> EditableTable<'a> {
                                                         || global
                                                             .active_table
                                                             .is_some_and(|t| t != table_id);
+                                                    // Enter edit mode on the press itself (not only
+                                                    // on a completed click), so a drag that starts
+                                                    // here selects text like in a paragraph. A press
+                                                    // on a link waits for the click that opens it.
+                                                    let pressed_here = response.hovered()
+                                                        && ui.input(|i| i.pointer.primary_pressed());
                                                     let activate_cell = !link_opened
                                                         && (response.clicked()
                                                             || response.double_clicked()
-                                                            || (switching_from_other
-                                                                && response.hovered()
-                                                                && ui.input(|i| {
-                                                                    i.pointer.primary_pressed()
-                                                                })));
+                                                            || (pressed_here
+                                                                && (switching_from_other
+                                                                    || !hovering_link)));
                                                     if activate_cell && !read_only {
                                                         let cursor_char = ui
                                                             .ctx()
@@ -3629,6 +3689,9 @@ impl<'a> EditableTable<'a> {
                                                             col_idx,
                                                             cursor_char,
                                                         );
+                                                        edit_state.drag_select_anchor = cursor_char
+                                                            .filter(|_| pressed_here)
+                                                            .map(|c| (row_idx, col_idx, c));
                                                     }
                                                     if hovering_link {
                                                         ui.ctx().set_cursor_icon(
@@ -8689,6 +8752,79 @@ mod tests {
         assert_eq!(data.rows[1][0].text, "xa");
         let cell_id = table_id.with("cell").with(1usize).with(0usize);
         assert!(ctx.memory(|m| m.has_focus(cell_id)));
+    }
+
+    #[test]
+    fn table_cell_drag_from_display_mode_selects_text() {
+        use eframe::egui::{self, Event, PointerButton};
+
+        // Focus elsewhere (e.g. Split's raw pane): the cell is in display mode
+        // when the press lands, so it must enter edit mode on the press and
+        // follow the drag, like dragging across a paragraph does.
+        let ctx = egui::Context::default();
+        crate::fonts::setup_fonts_lazy(&ctx);
+        let table_id = egui::Id::new("drag_select_table");
+        let mut data = TableData::new(2, 2);
+        data.rows[1][0] = TableCellData::new("hello world");
+
+        let frame = |events: Vec<Event>, data: &mut TableData| {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw, |ctx| {
+                egui::CentralPanel::default().show_inside(ctx, |ui| {
+                    EditableTable::new(data).id(table_id).show(ui);
+                });
+            });
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        frame(Vec::new(), &mut data);
+        let cell_rect: egui::Rect = ctx
+            .data(|d| d.get_temp(table_id.with("display_cell_rect").with((1usize, 0usize))))
+            .expect("display cell rect recorded");
+        let start = egui::pos2(cell_rect.left() + 1.0, cell_rect.center().y);
+        let end = egui::pos2(cell_rect.right() - 1.0, cell_rect.center().y);
+
+        frame(
+            vec![Event::PointerMoved(start), button(start, true)],
+            &mut data,
+        );
+        for step in 1..=4 {
+            let pos = start.lerp(end, step as f32 / 4.0);
+            frame(vec![Event::PointerMoved(pos)], &mut data);
+        }
+
+        let cell_id = table_id.with("cell").with(1usize).with(0usize);
+        let range = egui::text_edit::TextEditState::load(&ctx, cell_id)
+            .and_then(|s| s.cursor.char_range())
+            .expect("cell has a cursor");
+        assert_eq!(
+            (range.secondary.index, range.primary.index),
+            (0, "hello world".len()),
+            "drag across the cell should select its text"
+        );
+        assert!(ctx.memory(|m| m.has_focus(cell_id)));
+
+        frame(vec![button(end, false)], &mut data);
+        let range = egui::text_edit::TextEditState::load(&ctx, cell_id)
+            .and_then(|s| s.cursor.char_range())
+            .expect("cell has a cursor");
+        assert_ne!(
+            range.primary, range.secondary,
+            "release keeps the selection"
+        );
+        assert_eq!(data.rows[1][0].text, "hello world", "text unchanged");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
