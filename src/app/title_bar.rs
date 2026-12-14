@@ -48,6 +48,40 @@ fn maximized_top_overhang(is_maximized: bool, outer_rect_min_y: Option<f32>) -> 
     }
 }
 
+/// Make a window button also respond up to the title bar's top edge and, for the
+/// close button of a maximized window, up to the window's right edge.
+///
+/// The buttons are drawn a few pixels below the top of the bar. Native caption
+/// buttons reach the screen edge, so a pointer thrown into the top corner of a
+/// maximized window hits Close; here it landed in the gap above the button.
+/// Only the hit area grows: the returned response keeps the button's own rect,
+/// so hover backgrounds and icons are drawn where they were.
+fn chrome_button_edge_hit(
+    ui: &mut egui::Ui,
+    btn: egui::Response,
+    bar_top: f32,
+    right_edge: Option<f32>,
+) -> egui::Response {
+    let rect = chrome_button_hit_rect(btn.rect, bar_top, right_edge);
+    if rect == btn.rect {
+        return btn;
+    }
+    let edge = ui.interact(rect, btn.id.with("edge_hit"), egui::Sense::click());
+    let button_rect = btn.rect;
+    btn.union(edge).with_new_rect(button_rect)
+}
+
+/// Hit rect of a window button: its own rect stretched up to `bar_top` and, when
+/// given, right to `right_edge`. Never shrinks the button.
+fn chrome_button_hit_rect(button: egui::Rect, bar_top: f32, right_edge: Option<f32>) -> egui::Rect {
+    let mut rect = button;
+    rect.min.y = rect.min.y.min(bar_top);
+    if let Some(right) = right_edge {
+        rect.max.x = rect.max.x.max(right);
+    }
+    rect
+}
+
 impl FerriteApp {
     /// Render the custom title bar panel.
     pub(crate) fn render_title_bar(
@@ -73,6 +107,12 @@ impl FerriteApp {
             .show_inside(ui, |ui| {
                 // Remove spacing between elements
                 ui.spacing_mut().item_spacing.y = 0.0;
+
+                // Window edges, for the window buttons' hit areas (see `chrome_button_edge_hit`).
+                let bar_top = ui.max_rect().top();
+                let bar_right = ui.max_rect().right();
+                // A maximized window has no resize corner to keep free on the right.
+                let close_right_edge = is_maximized.then_some(bar_right);
 
                 // Add top padding for title bar. When maximized borderless on Windows the
                 // window top can sit a few px above the monitor; compensate so the title
@@ -426,6 +466,8 @@ impl FerriteApp {
                                 .frame(false)
                                 .min_size(WINDOW_CHROME_BTN_SIZE),
                         );
+                        let close_btn =
+                            chrome_button_edge_hit(ui, close_btn, bar_top, close_right_edge);
                         // Rounded hover background; white icon on hover, normal otherwise
                         let close_icon_color = if close_btn.hovered() {
                             ui.painter().rect_filled(
@@ -473,6 +515,7 @@ impl FerriteApp {
                                 .frame(false)
                                 .min_size(WINDOW_CHROME_BTN_SIZE),
                         );
+                        let max_btn = chrome_button_edge_hit(ui, max_btn, bar_top, None);
                         if max_btn.hovered() {
                             ui.painter().rect_filled(
                                 max_btn.rect,
@@ -571,6 +614,7 @@ impl FerriteApp {
                                 .frame(false)
                                 .min_size(WINDOW_CHROME_BTN_SIZE),
                         );
+                        let min_btn = chrome_button_edge_hit(ui, min_btn, bar_top, None);
                         if min_btn.hovered() {
                             ui.painter().rect_filled(
                                 min_btn.rect,
@@ -599,6 +643,8 @@ impl FerriteApp {
                                 .frame(false)
                                 .min_size(egui::vec2(36.0, 22.0)),
                         );
+                        let fullscreen_btn =
+                            chrome_button_edge_hit(ui, fullscreen_btn, bar_top, None);
                         if fullscreen_btn.hovered() || is_fullscreen {
                             ui.painter().rect_filled(
                                 fullscreen_btn.rect,
@@ -868,5 +914,88 @@ mod tests {
     #[test]
     fn no_overhang_when_outer_rect_unknown() {
         assert_eq!(maximized_top_overhang(true, None), 0.0);
+    }
+
+    #[test]
+    fn hit_rect_reaches_top_edge_and_optional_right_edge() {
+        let button = egui::Rect::from_min_max(egui::pos2(900.0, 10.0), egui::pos2(929.0, 28.0));
+        assert_eq!(
+            chrome_button_hit_rect(button, 0.0, None),
+            egui::Rect::from_min_max(egui::pos2(900.0, 0.0), egui::pos2(929.0, 28.0))
+        );
+        assert_eq!(
+            chrome_button_hit_rect(button, 0.0, Some(941.0)),
+            egui::Rect::from_min_max(egui::pos2(900.0, 0.0), egui::pos2(941.0, 28.0))
+        );
+        // Never shrinks.
+        assert_eq!(chrome_button_hit_rect(button, 20.0, Some(920.0)), button);
+    }
+
+    /// Click at `pos` over three frames (move, press, release) while `show` draws.
+    fn click_at(
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        mut show: impl FnMut(&mut egui::Ui) -> (bool, bool),
+    ) -> (bool, bool) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0));
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut result = (false, false);
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![press(true)],
+            vec![press(false)],
+        ] {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw, |ui| {
+                let (hovered, clicked) = show(ui);
+                result.0 |= hovered;
+                result.1 |= clicked;
+            });
+        }
+        result
+    }
+
+    #[test]
+    fn window_button_is_clicked_from_the_top_edge() {
+        let ctx = egui::Context::default();
+        let button_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let draw = |ui: &mut egui::Ui, edge: bool| {
+            ui.add_space(10.0);
+            let btn = ui.add(egui::Button::new("x").min_size(WINDOW_CHROME_BTN_SIZE));
+            button_rect.set(btn.rect);
+            let btn = if edge {
+                chrome_button_edge_hit(ui, btn, 0.0, None)
+            } else {
+                btn
+            };
+            assert_eq!(btn.rect, button_rect.get(), "drawing rect must not move");
+            (btn.hovered(), btn.clicked())
+        };
+        // Lay out once to learn where the button is.
+        let _ = click_at(&ctx, egui::pos2(-50.0, -50.0), |ui| draw(ui, true));
+        let button_rect = button_rect.get();
+        let top_edge = egui::pos2(button_rect.center().x, 1.0);
+        assert!(
+            top_edge.y < button_rect.min.y,
+            "probe must be above the drawn button"
+        );
+
+        // Without the edge hit area the top edge misses the button (the reported bug).
+        let ctx_plain = egui::Context::default();
+        assert_eq!(
+            click_at(&ctx_plain, top_edge, |ui| draw(ui, false)),
+            (false, false)
+        );
+        // With it, hovering and clicking at the top edge work.
+        assert_eq!(click_at(&ctx, top_edge, |ui| draw(ui, true)), (true, true));
     }
 }
