@@ -911,6 +911,37 @@ mod tests {
     }
 
     #[test]
+    fn automatic_theme_keeps_raw_markdown_readable_in_light_mode() {
+        // Raw view of a plain markdown line on a light background: Automatic
+        // (no theme name) must give dark text. The old fixed default
+        // `base16-ocean.dark` gives pale text there.
+        let luminance = |c: Color32| {
+            (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0
+        };
+        let max_luminance = |lines: Vec<HighlightedLine>| {
+            lines
+                .iter()
+                .flat_map(|l| &l.segments)
+                .filter(|s| !s.text.trim().is_empty())
+                .map(|s| luminance(s.foreground))
+                .fold(0.0f32, f32::max)
+        };
+        let text = "Plain paragraph text\n";
+        let automatic = max_luminance(highlight_code(text, "markdown", false));
+        assert!(automatic < 0.4, "light mode text luminance {automatic}");
+        let legacy = max_luminance(highlight_code_with_theme(
+            text,
+            "markdown",
+            "base16-ocean.dark",
+            false,
+        ));
+        assert!(
+            legacy > 0.6,
+            "legacy default is pale ({legacy}): the reported bug"
+        );
+    }
+
+    #[test]
     fn terminal_palette_themes_produce_visible_text() {
         // QA ISS-10: bat's `ansi` / `base16` / `base16-256` themes encode palette
         // indices with alpha 0 (and "terminal default" with alpha 1). Taken as

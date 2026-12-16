@@ -2190,8 +2190,14 @@ pub struct Settings {
     // ─────────────────────────────────────────────────────────────────────────
     // Syntax Highlighting
     // ─────────────────────────────────────────────────────────────────────────
-    /// Syntax highlighting theme name
+    /// Syntax highlighting theme name. Empty = Automatic: the dark or light
+    /// default theme, following the app theme.
     pub syntax_theme: String,
+
+    /// Set once the old fixed default syntax theme has been migrated to
+    /// Automatic (see [`Settings::sanitize`]). Absent in older config files.
+    #[serde(default)]
+    pub syntax_theme_auto_migrated: bool,
 
     // ─────────────────────────────────────────────────────────────────────────
     // Format Toolbar
@@ -2648,7 +2654,9 @@ impl Default for Settings {
             split_ratio: 0.5,
 
             // Syntax Highlighting
-            syntax_theme: String::from("base16-ocean.dark"),
+            // Automatic: a fixed dark theme was unreadable in light mode.
+            syntax_theme: String::new(),
+            syntax_theme_auto_migrated: true,
 
             // Format Toolbar
             format_toolbar_visible: true, // Shown by default
@@ -3163,9 +3171,30 @@ impl Settings {
     ///
     /// This is useful after loading settings from a file that might have
     /// been manually edited with invalid values.
+    /// The syntax theme every install used to save by default, whatever the app theme.
+    const LEGACY_DEFAULT_SYNTAX_THEME: &'static str = "base16-ocean.dark";
+
+    /// Once per config: the old fixed default syntax theme becomes Automatic.
+    ///
+    /// The default used to be `base16-ocean.dark` even in light mode, where its
+    /// pale text is hard to read on the light editor background. Automatic picks
+    /// that same theme in dark mode, so dark mode looks unchanged. A theme chosen
+    /// after the migration, including this one, is kept.
+    fn migrate_legacy_default_syntax_theme(&mut self) {
+        if self.syntax_theme_auto_migrated {
+            return;
+        }
+        if self.syntax_theme == Self::LEGACY_DEFAULT_SYNTAX_THEME {
+            self.syntax_theme.clear();
+        }
+        self.syntax_theme_auto_migrated = true;
+    }
+
     pub fn sanitize(&mut self) {
         // Normalize stored paths (removes Windows \\?\ prefixes and deduplicates)
         self.normalize_stored_paths();
+
+        self.migrate_legacy_default_syntax_theme();
 
         // Clamp font size
         self.font_size = self
@@ -3847,9 +3876,12 @@ mod tests {
 
     #[test]
     fn test_settings_deserialize_empty_json() {
-        // Empty JSON object - should use all defaults
+        // Empty JSON object - should use all defaults once loaded (every load
+        // sanitizes; that also runs the one-time syntax theme migration, whose
+        // flag is absent, i.e. false, in a file that predates it).
         let json = "{}";
-        let settings: Settings = serde_json::from_str(json).unwrap();
+        let mut settings: Settings = serde_json::from_str(json).unwrap();
+        settings.sanitize();
         assert_eq!(settings, Settings::default());
     }
 
@@ -5301,5 +5333,40 @@ mod tests {
         assert_eq!(loaded.spellcheck_language, "en_GB");
         assert!(!loaded.spellcheck_ignore_all_caps);
         assert!(loaded.spellcheck_ignore_words_with_digits);
+    }
+
+    #[test]
+    fn default_syntax_theme_is_automatic() {
+        let settings = Settings::default();
+        assert!(
+            settings.syntax_theme.is_empty(),
+            "Automatic follows the app theme"
+        );
+        assert!(settings.syntax_theme_auto_migrated);
+    }
+
+    #[test]
+    fn legacy_default_syntax_theme_migrates_to_automatic_once() {
+        // A config saved by an older version: the fixed default, no migration flag.
+        let json = r#"{"syntax_theme": "base16-ocean.dark"}"#;
+        let mut settings: Settings = serde_json::from_str(json).unwrap();
+        assert!(!settings.syntax_theme_auto_migrated);
+        settings.sanitize();
+        assert_eq!(settings.syntax_theme, "");
+        assert!(settings.syntax_theme_auto_migrated);
+
+        // Chosen again after the migration: kept.
+        settings.syntax_theme = "base16-ocean.dark".into();
+        settings.sanitize();
+        assert_eq!(settings.syntax_theme, "base16-ocean.dark");
+    }
+
+    #[test]
+    fn other_syntax_themes_survive_the_migration() {
+        let json = r#"{"syntax_theme": "Solarized (light)"}"#;
+        let mut settings: Settings = serde_json::from_str(json).unwrap();
+        settings.sanitize();
+        assert_eq!(settings.syntax_theme, "Solarized (light)");
+        assert!(settings.syntax_theme_auto_migrated);
     }
 }
